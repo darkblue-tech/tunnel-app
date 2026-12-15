@@ -8,9 +8,9 @@
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>DarkTunnel Client</AssemblyName>
-    <Version>1.0.6</Version>
-    <InformationalVersion>1.0.6r</InformationalVersion>
-    <ApplicationVersion>1.0.6.0</ApplicationVersion>
+    <Version>1.0.7</Version>
+    <InformationalVersion>1.0.7r</InformationalVersion>
+    <ApplicationVersion>1.0.7.0</ApplicationVersion>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
     <Company>darkblue.tech</Company>
     <Authors>Artem Ratushnyak</Authors>
