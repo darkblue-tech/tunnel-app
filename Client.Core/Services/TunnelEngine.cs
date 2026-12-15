@@ -2,7 +2,9 @@ using Client.Core.Grpc;
 using Client.Core.Quic;
 using Client.Core.WebRtc;
 using Client.Core.WebSocket;
+using System.Buffers;
 using System.Collections.Concurrent;
+using System.Net.Quic;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
@@ -67,6 +69,7 @@ public class TunnelEngine
     private Func<bool, Task<string>>? _tokenProvider;
     private bool _forceTokenRefresh;
     private int _consecutiveAuthFailures;
+    private int _consecutiveEmptyTokenFailures;
 
     private async Task<(IControlChannelClient Client, ControlMessageDto FirstMsg)> TryConnectProtocolAsync(IControlChannelClient client, Uri uri, string serverToken)
     {
@@ -91,12 +94,20 @@ public class TunnelEngine
         _forceTokenRefresh = false;
         if (string.IsNullOrEmpty(serverToken))
         {
+            if (++_consecutiveEmptyTokenFailures < 3)
+            {
+                Log($"Session token unavailable (attempt {_consecutiveEmptyTokenFailures}/3); retrying...");
+                _forceTokenRefresh = true;
+                return;
+            }
+
             Log("No valid session token available.");
             OnTokenExpired?.Invoke();
             _intentionalStop = true;
             _lifetime!.Cancel();
             return;
         }
+        _consecutiveEmptyTokenFailures = 0;
 
         var streams = new ConcurrentDictionary<string, LocalStreamSession>();
         IControlChannelClient? client = null;
@@ -160,6 +171,15 @@ public class TunnelEngine
         }
 
         using var connectionCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime!.Token);
+        var nativeSessions = new ConcurrentDictionary<string, TcpClient>();
+
+        if (client is INativeStreamTransport nativeTransport && nativeTransport.UsesNativeDataStreams)
+        {
+            _ = nativeTransport.RunNativeStreamAcceptLoopAsync(
+                (streamId, quicDataStream, ct) => HandleNativeDataStreamAsync(
+                    streamId, quicDataStream, localHost, localPort, nativeSessions, ct),
+                connectionCts.Token);
+        }
 
         _ = Task.Run(async () =>
         {
@@ -171,7 +191,12 @@ public class TunnelEngine
                     if (client != null) await client.SendPingAsync();
                 }
                 catch (OperationCanceledException) { break; }
-                catch { break; }
+                catch (Exception ex)
+                {
+                    Log($"Keep-alive ping failed ({ex.Message}), resetting connection...");
+                    try { connectionCts.Cancel(); } catch { }
+                    break;
+                }
             }
         }, connectionCts.Token);
 
@@ -245,7 +270,7 @@ public class TunnelEngine
 
                         if (streams.TryGetValue(streamId, out var session))
                         {
-                            await session.WriteToLocalAsync(payload);
+                            session.WriteToLocal(payload);
                         }
                         break;
                     }
@@ -278,13 +303,20 @@ public class TunnelEngine
                     break;
             }
             
-            message = await client.ReceiveAsync(_lifetime!.Token);
+            message = await client.ReceiveAsync(connectionCts.Token);
         }
 
         foreach (var kv in streams)
         {
             await kv.Value.CloseAsync();
         }
+
+        foreach (var kv in nativeSessions)
+        {
+            try { kv.Value.Dispose(); } catch { }
+        }
+        nativeSessions.Clear();
+        OnConnectionCountChanged?.Invoke(0);
         
         connectionCts.Cancel();
 
@@ -293,6 +325,103 @@ public class TunnelEngine
             await client.DisposeAsync();
         }
     }
+
+#pragma warning disable CA1416
+    private async Task HandleNativeDataStreamAsync(
+        string streamId,
+        Stream quicDataStream,
+        string localHost,
+        int localPort,
+        ConcurrentDictionary<string, TcpClient> nativeSessions,
+        CancellationToken ct)
+    {
+        using var localClient = new TcpClient { NoDelay = true };
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        try
+        {
+            await localClient.ConnectAsync(localHost, localPort, linkedCts.Token);
+            if (!nativeSessions.TryAdd(streamId, localClient))
+            {
+                return;
+            }
+            OnConnectionCountChanged?.Invoke(nativeSessions.Count);
+            Log($"Accepted public connection -> native QUIC stream {streamId}");
+
+            using var localStream = localClient.GetStream();
+
+            var localToQuic = Task.Run(async () =>
+            {
+                var buffer = ArrayPool<byte>.Shared.Rent(32 * 1024);
+                try
+                {
+                    while (!linkedCts.IsCancellationRequested)
+                    {
+                        var read = await localStream.ReadAsync(buffer, 0, buffer.Length, linkedCts.Token);
+                        if (read <= 0)
+                        {
+                            if (quicDataStream is QuicStream qs)
+                            {
+                                qs.CompleteWrites();
+                            }
+                            break;
+                        }
+
+                        BandwidthTracker.AddTx(read);
+                        await quicDataStream.WriteAsync(buffer.AsMemory(0, read), linkedCts.Token);
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (IOException) { try { linkedCts.Cancel(); } catch { } }
+                catch (ObjectDisposedException) { try { linkedCts.Cancel(); } catch { } }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+            }, CancellationToken.None);
+
+            var quicToLocal = Task.Run(async () =>
+            {
+                var buffer = ArrayPool<byte>.Shared.Rent(32 * 1024);
+                try
+                {
+                    while (!linkedCts.IsCancellationRequested)
+                    {
+                        var read = await quicDataStream.ReadAsync(buffer, 0, buffer.Length, linkedCts.Token);
+                        if (read <= 0)
+                        {
+                            try { localClient.Client.Shutdown(SocketShutdown.Send); } catch { }
+                            break;
+                        }
+
+                        await localStream.WriteAsync(buffer.AsMemory(0, read), linkedCts.Token);
+                        BandwidthTracker.AddRx(read);
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (IOException) { try { linkedCts.Cancel(); } catch { } }
+                catch (ObjectDisposedException) { try { linkedCts.Cancel(); } catch { } }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+            }, CancellationToken.None);
+
+            await Task.WhenAll(localToQuic, quicToLocal);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log($"Native stream {streamId} error: {ex.Message}");
+        }
+        finally
+        {
+            if (nativeSessions.TryRemove(streamId, out _))
+            {
+                OnConnectionCountChanged?.Invoke(nativeSessions.Count);
+            }
+        }
+    }
+#pragma warning restore CA1416
 
     public void StopTunnel()
     {
@@ -331,8 +460,10 @@ internal sealed class LocalStreamSession
         _registry = registry;
         _log = log;
         _onCountChanged = onCountChanged;
-        _writeChannel = System.Threading.Channels.Channel.CreateBounded<byte[]>(new System.Threading.Channels.BoundedChannelOptions(32)
+        _writeChannel = System.Threading.Channels.Channel.CreateBounded<byte[]>(new System.Threading.Channels.BoundedChannelOptions(512)
         {
+            SingleReader = true,
+            SingleWriter = false,
             FullMode = System.Threading.Channels.BoundedChannelFullMode.Wait
         });
     }
@@ -367,7 +498,7 @@ internal sealed class LocalStreamSession
 
     private async Task ReadLoopAsync()
     {
-        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(16 * 1024);
+        var buffer = ArrayPool<byte>.Shared.Rent(32 * 1024);
         try
         {
             while (!_cts.IsCancellationRequested && _localStream != null)
@@ -380,7 +511,6 @@ internal sealed class LocalStreamSession
                 try
                 {
                     await _client.SendStreamDataAsync(_streamId, buffer.AsMemory(0, read));
-                    await Task.Yield();
                 }
                 catch (Exception ex)
                 {
@@ -394,7 +524,7 @@ internal sealed class LocalStreamSession
         }
         finally
         {
-            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+            ArrayPool<byte>.Shared.Return(buffer);
             _writeChannel.Writer.TryComplete();
         }
     }
@@ -406,17 +536,20 @@ internal sealed class LocalStreamSession
             if (_localStream != null)
             {
                 await _localStream.WriteAsync(payload, 0, payload.Length, _cts.Token);
-                await _localStream.FlushAsync(_cts.Token);
                 BandwidthTracker.AddRx(payload.Length);
             }
         }
     }
 
-    public async Task WriteToLocalAsync(byte[] payload)
+    public void WriteToLocal(byte[] payload)
     {
         if (!_cts.IsCancellationRequested)
         {
-            await _writeChannel.Writer.WriteAsync(payload, _cts.Token);
+            if (!_writeChannel.Writer.TryWrite(payload))
+            {
+                _log($"Stream {_streamId} local write buffer full, closing stalled stream");
+                _ = CloseAndNotifyAsync();
+            }
         }
     }
 

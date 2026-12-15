@@ -24,3 +24,11 @@ public interface IControlChannelClient : IAsyncDisposable
     Task SendStreamCloseAsync(string streamId);
     Task<ControlMessageDto?> ReceiveAsync(CancellationToken cancellationToken);
 }
+
+public interface INativeStreamTransport
+{
+    bool UsesNativeDataStreams { get; }
+    Task RunNativeStreamAcceptLoopAsync(
+        Func<string, System.IO.Stream, CancellationToken, Task> onInboundDataStream,
+        CancellationToken cancellationToken);
+}

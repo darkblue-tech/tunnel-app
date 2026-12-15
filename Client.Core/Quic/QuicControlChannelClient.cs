@@ -13,12 +13,14 @@ using Client.Core.Services;
 
 namespace Client.Core.Quic;
 
-public class QuicControlChannelClient : IControlChannelClient
+public class QuicControlChannelClient : IControlChannelClient, INativeStreamTransport
 {
     private QuicConnection? _connection;
     private QuicStream? _controlStream;
     private StreamReader? _reader;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+
+    public bool UsesNativeDataStreams { get; private set; }
 
     public async Task ConnectAsync(Uri uri, CancellationToken cancellationToken)
     {
@@ -58,18 +60,21 @@ public class QuicControlChannelClient : IControlChannelClient
                 TargetHost = host,
                 ApplicationProtocols = new System.Collections.Generic.List<SslApplicationProtocol> 
                 { 
+                    new SslApplicationProtocol("tunnel-quic-v2"),
                     new SslApplicationProtocol("tunnel-quic") 
                 },
                 RemoteCertificateValidationCallback = (sender, cert, chain, errors) => errors == SslPolicyErrors.None
             },
             DefaultStreamErrorCode = 0,
             DefaultCloseErrorCode = 0,
-            MaxInboundBidirectionalStreams = 100,
-            MaxInboundUnidirectionalStreams = 100,
-            IdleTimeout = TimeSpan.FromMinutes(2)
+            MaxInboundBidirectionalStreams = 256,
+            MaxInboundUnidirectionalStreams = 16,
+            IdleTimeout = TimeSpan.FromMinutes(2),
+            KeepAliveInterval = TimeSpan.FromSeconds(15)
         };
 
         _connection = await QuicConnection.ConnectAsync(options, cancellationToken);
+        UsesNativeDataStreams = _connection.NegotiatedApplicationProtocol == new SslApplicationProtocol("tunnel-quic-v2");
         
         _controlStream = await _connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, cancellationToken);
         _reader = new StreamReader(_controlStream, Encoding.UTF8, leaveOpen: true);
@@ -108,8 +113,9 @@ public class QuicControlChannelClient : IControlChannelClient
         await _sendLock.WaitAsync();
         try
         {
-            await _controlStream.WriteAsync(bufferWriter.WrittenMemory, CancellationToken.None);
-            await _controlStream.FlushAsync();
+            using var writeCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await _controlStream.WriteAsync(bufferWriter.WrittenMemory, writeCts.Token);
+            await _controlStream.FlushAsync(writeCts.Token);
         }
         finally
         {
@@ -186,13 +192,78 @@ public class QuicControlChannelClient : IControlChannelClient
         await _sendLock.WaitAsync();
         try
         {
-            await _controlStream.WriteAsync(bytes, CancellationToken.None);
-            await _controlStream.FlushAsync();
+            using var writeCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await _controlStream.WriteAsync(bytes, writeCts.Token);
+            await _controlStream.FlushAsync(writeCts.Token);
         }
         finally
         {
             _sendLock.Release();
         }
+    }
+
+    public async Task RunNativeStreamAcceptLoopAsync(
+        Func<string, Stream, CancellationToken, Task> onInboundDataStream,
+        CancellationToken cancellationToken)
+    {
+        if (_connection == null || !UsesNativeDataStreams) return;
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            QuicStream dataStream;
+            try
+            {
+                dataStream = await _connection.AcceptInboundStreamAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (QuicException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+
+            _ = HandleInboundNativeStreamAsync(dataStream, onInboundDataStream, cancellationToken);
+        }
+    }
+
+    private static async Task HandleInboundNativeStreamAsync(
+        QuicStream dataStream,
+        Func<string, Stream, CancellationToken, Task> onInboundDataStream,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using (dataStream)
+            {
+                using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                headerCts.CancelAfter(TimeSpan.FromSeconds(10));
+
+                var prefix = new byte[2];
+                await dataStream.ReadExactlyAsync(prefix, headerCts.Token);
+                byte version = prefix[0];
+                int idLen = prefix[1];
+                if (version != 0x01 || idLen <= 0)
+                {
+                    return;
+                }
+
+                var idBuf = new byte[idLen];
+                await dataStream.ReadExactlyAsync(idBuf, headerCts.Token);
+                var streamId = Encoding.UTF8.GetString(idBuf);
+
+                await onInboundDataStream(streamId, dataStream, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (EndOfStreamException) { }
+        catch (QuicException) { }
+        catch (ObjectDisposedException) { }
     }
 
     public async ValueTask DisposeAsync()
@@ -211,7 +282,5 @@ public class QuicControlChannelClient : IControlChannelClient
             }
         }
         catch { }
-        
-        _sendLock.Dispose();
     }
 }

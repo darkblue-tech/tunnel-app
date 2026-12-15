@@ -65,4 +65,14 @@ public class UpdateServiceTests
         Assert.DoesNotContain("/api/api/", resolved.ToString());
         Assert.Equal("https://tunnel.darkblue.tech/api/version/file/file.exe", resolved.ToString());
     }
+
+    [Theory]
+    [InlineData("http://tunnel.darkblue.tech/api/version/file/file.exe")]
+    [InlineData("https://evil.example.com/DarkTunnel-Setup.exe")]
+    [InlineData("http://github.com/darkblue-tech/tunnel-app/releases/download/v1.0.3/file.exe")]
+    public void ResolveAbsoluteUrl_RejectsInsecureOrUntrustedUrls(string url)
+    {
+        var service = new UpdateService();
+        Assert.Throws<InvalidOperationException>(() => service.ResolveAbsoluteUrl(url));
+    }
 }

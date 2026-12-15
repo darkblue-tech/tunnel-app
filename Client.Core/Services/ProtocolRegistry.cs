@@ -27,10 +27,11 @@ public static class ProtocolRegistry
         {
             try
             {
+                var escapedExecPath = exePath.Replace("\\", "\\\\").Replace("\"", "\\\"");
                 var desktopFile = $@"
 [Desktop Entry]
 Name=DarkTunnel
-Exec={exePath} %u
+Exec=""{escapedExecPath}"" %u
 Type=Application
 Terminal=false
 MimeType=x-scheme-handler/darktunnel;

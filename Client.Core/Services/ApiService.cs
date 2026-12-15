@@ -26,7 +26,11 @@ public class ApiService
         var token = await _authService.GetTokenAsync();
         if (string.IsNullOrEmpty(token))
         {
-            throw new UnauthorizedAccessException("No token available");
+            if (!await _authService.HasSavedSessionAsync())
+            {
+                throw new UnauthorizedAccessException("No session available");
+            }
+            throw new HttpRequestException("Authentication temporarily unavailable");
         }
 
         var request1 = requestFactory();
@@ -35,10 +39,14 @@ public class ApiService
         var response = await _httpClient.SendAsync(request1);
         if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
         {
-            var newToken = await _authService.RefreshTokenAsync();
+            var newToken = await _authService.RefreshTokenAsync(force: true);
             if (string.IsNullOrEmpty(newToken))
             {
-                throw new UnauthorizedAccessException("Session expired");
+                if (!await _authService.HasSavedSessionAsync())
+                {
+                    throw new UnauthorizedAccessException("Session expired");
+                }
+                throw new HttpRequestException("Token refresh temporarily unavailable");
             }
 
             var request2 = requestFactory();

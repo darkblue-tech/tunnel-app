@@ -5,14 +5,27 @@ using System.Net.Http;
 using System.Net.Http.Json;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace Client.Core.Services;
 
-public class UpdateService
+public partial class UpdateService
 {
+    private static readonly HashSet<string> AllowedUpdateHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "tunnel.darkblue.tech",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    };
+
+    [GeneratedRegex("^[A-Za-z0-9._-]+$", RegexOptions.Compiled)]
+    private static partial Regex SafeFileNameRegex();
+
     private readonly HttpClient _httpClient;
     private readonly string _baseUrl;
 
@@ -130,15 +143,23 @@ public class UpdateService
         var fallbackUrl = updateInfo.FallbackUrl;
 
         var resolvedPrimary = ResolveAbsoluteUrl(primaryUrl);
-        var fileName = Path.GetFileName(resolvedPrimary.LocalPath);
-        if (string.IsNullOrEmpty(fileName) || !fileName.Contains('.'))
+        var rawFileName = Path.GetFileName(resolvedPrimary.LocalPath);
+        var fileName = (!string.IsNullOrEmpty(rawFileName) && rawFileName.Contains('.') &&
+                        !rawFileName.Contains("..", StringComparison.Ordinal) && SafeFileNameRegex().IsMatch(rawFileName))
+            ? rawFileName
+            : (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "DarkTunnel-Setup.exe"
+                : RuntimeInformation.IsOSPlatform(OSPlatform.Linux) ? "DarkTunnel.AppImage" : "DarkTunnel.dmg");
+
+        var updatesDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "darkblue.tech", "Tunnel", "updates");
+        Directory.CreateDirectory(updatesDir);
+        if (!OperatingSystem.IsWindows())
         {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) fileName = "DarkTunnel-Setup.exe";
-            else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux)) fileName = "DarkTunnel.AppImage";
-            else fileName = "DarkTunnel.dmg";
+            try { File.SetUnixFileMode(updatesDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); } catch { }
         }
 
-        var targetFile = Path.Combine(Path.GetTempPath(), fileName);
+        var targetFile = Path.Combine(updatesDir, $"{Guid.NewGuid():N}_{fileName}");
 
         var downloaded = await DownloadUpdateWithProgressAsync(primaryUrl, fallbackUrl, targetFile, progress, cancellationToken);
         if (!downloaded || !File.Exists(targetFile))
@@ -147,20 +168,40 @@ public class UpdateService
             return false;
         }
 
+        if (!string.IsNullOrWhiteSpace(updateInfo.Sha256))
+        {
+            try
+            {
+                var expectedHash = Convert.FromHexString(updateInfo.Sha256.Trim());
+                await using var verifyStream = File.OpenRead(targetFile);
+                var actualHash = await SHA256.HashDataAsync(verifyStream, cancellationToken);
+                if (!CryptographicOperations.FixedTimeEquals(expectedHash, actualHash))
+                {
+                    Console.WriteLine("[UpdateService] Update SHA-256 verification failed. Aborting update.");
+                    try { File.Delete(targetFile); } catch { }
+                    return false;
+                }
+            }
+            catch
+            {
+                try { File.Delete(targetFile); } catch { }
+                return false;
+            }
+        }
+
         try
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
                 if (targetFile.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                 {
-                    var currentExe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "DarkTunnel Client.exe");
                     var psi = new ProcessStartInfo
                     {
-                        FileName = "cmd.exe",
-                        Arguments = $"/c timeout /t 2 /nobreak >nul & \"{targetFile}\" /S & timeout /t 1 /nobreak >nul & start \"\" \"{currentExe}\"",
+                        FileName = targetFile,
                         CreateNoWindow = true,
                         UseShellExecute = false
                     };
+                    psi.ArgumentList.Add("/S");
                     Process.Start(psi);
                     Environment.Exit(0);
                     return true;
@@ -179,14 +220,16 @@ public class UpdateService
                             try
                             {
                                 File.Copy(targetFile, currentAppImage, overwrite: true);
-                                Process.Start(new ProcessStartInfo(currentAppImage) { UseShellExecute = true });
+                                var appPsi = new ProcessStartInfo(currentAppImage) { UseShellExecute = false };
+                                Process.Start(appPsi);
                                 Environment.Exit(0);
                                 return true;
                             }
                             catch { }
                         }
 
-                        Process.Start(new ProcessStartInfo(targetFile) { UseShellExecute = true });
+                        var targetPsi = new ProcessStartInfo(targetFile) { UseShellExecute = false };
+                        Process.Start(targetPsi);
                         Environment.Exit(0);
                         return true;
                     }
@@ -197,7 +240,9 @@ public class UpdateService
             {
                 if (targetFile.EndsWith(".dmg", StringComparison.OrdinalIgnoreCase))
                 {
-                    Process.Start(new ProcessStartInfo("open", targetFile));
+                    var macPsi = new ProcessStartInfo("open") { UseShellExecute = false };
+                    macPsi.ArgumentList.Add(targetFile);
+                    Process.Start(macPsi);
                     return true;
                 }
             }
@@ -279,44 +324,61 @@ public class UpdateService
 
     public static void OpenUrl(string url)
     {
-        try
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                Process.Start(new ProcessStartInfo("cmd", $"/c start {url.Replace("&", "^&")}") { CreateNoWindow = true });
-            }
-            else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-            {
-                Process.Start(new ProcessStartInfo("xdg-open", url));
-            }
-            else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
-            {
-                Process.Start(new ProcessStartInfo("open", url));
-            }
-            else
-            {
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-            }
+            throw new InvalidOperationException("Refusing to open non-HTTPS or invalid URL.");
         }
-        catch
+
+        var safeUrl = uri.AbsoluteUri;
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(safeUrl) { UseShellExecute = true });
+        }
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+        {
+            var psi = new ProcessStartInfo("xdg-open") { UseShellExecute = false };
+            psi.ArgumentList.Add(safeUrl);
+            Process.Start(psi);
+        }
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+        {
+            var psi = new ProcessStartInfo("open") { UseShellExecute = false };
+            psi.ArgumentList.Add(safeUrl);
+            Process.Start(psi);
+        }
+        else
+        {
+            Process.Start(new ProcessStartInfo(safeUrl) { UseShellExecute = true });
         }
     }
 
     public Uri ResolveAbsoluteUrl(string url)
     {
-        if (Uri.TryCreate(url, UriKind.Absolute, out var absUri) &&
-            (absUri.Scheme == Uri.UriSchemeHttp || absUri.Scheme == Uri.UriSchemeHttps))
-        {
-            return absUri;
-        }
-
         var baseUri = new Uri(_baseUrl.EndsWith("/") ? _baseUrl : _baseUrl + "/");
-        if (url.StartsWith("/"))
+        var isLocalDevBase = baseUri.Scheme == Uri.UriSchemeHttp &&
+                             (string.Equals(baseUri.Host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(baseUri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase));
+
+        if (url.StartsWith("/") && !url.StartsWith("//", StringComparison.Ordinal))
         {
             var origin = new Uri(baseUri.GetLeftPart(UriPartial.Authority));
             return new Uri(origin, url);
+        }
+
+        if (Uri.TryCreate(url, UriKind.Absolute, out var absUri))
+        {
+            var isAllowedScheme = string.Equals(absUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                                  (isLocalDevBase && string.Equals(absUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase));
+            var isAllowedHost = string.Equals(absUri.Host, baseUri.Host, StringComparison.OrdinalIgnoreCase) ||
+                                AllowedUpdateHosts.Contains(absUri.Host);
+
+            if (!isAllowedScheme || !isAllowedHost)
+            {
+                throw new InvalidOperationException($"Untrusted update URL rejected: {absUri}");
+            }
+
+            return absUri;
         }
 
         return new Uri(baseUri, url);
@@ -356,4 +418,7 @@ public class UpdateCheckResult
 
     [JsonPropertyName("mandatory")]
     public bool Mandatory { get; set; }
+
+    [JsonPropertyName("sha256")]
+    public string? Sha256 { get; set; }
 }

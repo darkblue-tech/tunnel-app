@@ -9,6 +9,10 @@ public class MacOsSecretStorageProvider : ISecretStorageProvider
 {
     private const string ServiceName = "DarkTunnel";
     private const string SecurityLibrary = "/System/Library/Frameworks/Security.framework/Security";
+    private const string CoreFoundationLibrary = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+
+    [DllImport(CoreFoundationLibrary)]
+    private static extern void CFRelease(IntPtr cf);
 
     [DllImport(SecurityLibrary)]
     private static extern int SecKeychainAddGenericPassword(
@@ -52,38 +56,57 @@ public class MacOsSecretStorageProvider : ISecretStorageProvider
     public Task SaveSecretAsync(string key, string secret)
     {
         var passwordBytes = Encoding.UTF8.GetBytes(secret);
+        var serviceNameLen = (uint)Encoding.UTF8.GetByteCount(ServiceName);
+        var keyByteLen = (uint)Encoding.UTF8.GetByteCount(key);
+        var itemRef = IntPtr.Zero;
 
-        var status = SecKeychainAddGenericPassword(
-            IntPtr.Zero,
-            (uint)ServiceName.Length,
-            ServiceName,
-            (uint)key.Length,
-            key,
-            (uint)passwordBytes.Length,
-            passwordBytes,
-            out var itemRef);
-
-        if (status == errSecDuplicateItem)
+        try
         {
-            status = SecKeychainFindGenericPassword(
+            var status = SecKeychainAddGenericPassword(
                 IntPtr.Zero,
-                (uint)ServiceName.Length,
+                serviceNameLen,
                 ServiceName,
-                (uint)key.Length,
+                keyByteLen,
                 key,
-                out var _,
-                out var _,
+                (uint)passwordBytes.Length,
+                passwordBytes,
                 out itemRef);
 
-            if (status == errSecSuccess && itemRef != IntPtr.Zero)
+            if (status == errSecDuplicateItem)
             {
-                status = SecKeychainItemModifyAttributesAndData(itemRef, IntPtr.Zero, (uint)passwordBytes.Length, passwordBytes);
+                if (itemRef != IntPtr.Zero)
+                {
+                    CFRelease(itemRef);
+                    itemRef = IntPtr.Zero;
+                }
+
+                status = SecKeychainFindGenericPassword(
+                    IntPtr.Zero,
+                    serviceNameLen,
+                    ServiceName,
+                    keyByteLen,
+                    key,
+                    out var _,
+                    out var _,
+                    out itemRef);
+
+                if (status == errSecSuccess && itemRef != IntPtr.Zero)
+                {
+                    status = SecKeychainItemModifyAttributesAndData(itemRef, IntPtr.Zero, (uint)passwordBytes.Length, passwordBytes);
+                }
+            }
+
+            if (status != errSecSuccess)
+            {
+                throw new Exception($"Failed to save secret to Keychain, OSStatus: {status}");
             }
         }
-
-        if (status != errSecSuccess)
+        finally
         {
-            throw new Exception($"Failed to save secret to Keychain, OSStatus: {status}");
+            if (itemRef != IntPtr.Zero)
+            {
+                CFRelease(itemRef);
+            }
         }
 
         return Task.CompletedTask;
@@ -91,48 +114,40 @@ public class MacOsSecretStorageProvider : ISecretStorageProvider
 
     public Task<string?> GetSecretAsync(string key)
     {
-        var status = SecKeychainFindGenericPassword(
-            IntPtr.Zero,
-            (uint)ServiceName.Length,
-            ServiceName,
-            (uint)key.Length,
-            key,
-            out var length,
-            out var dataPtr,
-            out var itemRef);
+        var serviceNameLen = (uint)Encoding.UTF8.GetByteCount(ServiceName);
+        var keyByteLen = (uint)Encoding.UTF8.GetByteCount(key);
+        var dataPtr = IntPtr.Zero;
+        var itemRef = IntPtr.Zero;
 
-        if (status == errSecItemNotFound)
+        try
         {
-            return Task.FromResult<string?>(null);
+            var status = SecKeychainFindGenericPassword(
+                IntPtr.Zero,
+                serviceNameLen,
+                ServiceName,
+                keyByteLen,
+                key,
+                out var length,
+                out dataPtr,
+                out itemRef);
+
+            if (status == errSecItemNotFound)
+            {
+                return Task.FromResult<string?>(null);
+            }
+
+            if (status != errSecSuccess)
+            {
+                throw new Exception($"Failed to get secret from Keychain, OSStatus: {status}");
+            }
+
+            var passwordBytes = new byte[length];
+            Marshal.Copy(dataPtr, passwordBytes, 0, (int)length);
+
+            var result = Encoding.UTF8.GetString(passwordBytes);
+            return Task.FromResult<string?>(result);
         }
-
-        if (status != errSecSuccess)
-        {
-            throw new Exception($"Failed to get secret from Keychain, OSStatus: {status}");
-        }
-
-        var passwordBytes = new byte[length];
-        Marshal.Copy(dataPtr, passwordBytes, 0, (int)length);
-        
-        SecKeychainItemFreeContent(IntPtr.Zero, dataPtr);
-
-        var result = Encoding.UTF8.GetString(passwordBytes);
-        return Task.FromResult<string?>(result);
-    }
-
-    public Task ClearSecretAsync(string key)
-    {
-        var status = SecKeychainFindGenericPassword(
-            IntPtr.Zero,
-            (uint)ServiceName.Length,
-            ServiceName,
-            (uint)key.Length,
-            key,
-            out var _,
-            out var dataPtr,
-            out var itemRef);
-
-        if (status == errSecSuccess)
+        finally
         {
             if (dataPtr != IntPtr.Zero)
             {
@@ -140,7 +155,44 @@ public class MacOsSecretStorageProvider : ISecretStorageProvider
             }
             if (itemRef != IntPtr.Zero)
             {
+                CFRelease(itemRef);
+            }
+        }
+    }
+
+    public Task ClearSecretAsync(string key)
+    {
+        var serviceNameLen = (uint)Encoding.UTF8.GetByteCount(ServiceName);
+        var keyByteLen = (uint)Encoding.UTF8.GetByteCount(key);
+        var dataPtr = IntPtr.Zero;
+        var itemRef = IntPtr.Zero;
+
+        try
+        {
+            var status = SecKeychainFindGenericPassword(
+                IntPtr.Zero,
+                serviceNameLen,
+                ServiceName,
+                keyByteLen,
+                key,
+                out var _,
+                out dataPtr,
+                out itemRef);
+
+            if (status == errSecSuccess && itemRef != IntPtr.Zero)
+            {
                 SecKeychainItemDelete(itemRef);
+            }
+        }
+        finally
+        {
+            if (dataPtr != IntPtr.Zero)
+            {
+                SecKeychainItemFreeContent(IntPtr.Zero, dataPtr);
+            }
+            if (itemRef != IntPtr.Zero)
+            {
+                CFRelease(itemRef);
             }
         }
 

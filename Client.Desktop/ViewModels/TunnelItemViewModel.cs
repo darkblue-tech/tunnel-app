@@ -62,20 +62,46 @@ public partial class TunnelItemViewModel : ViewModelBase
 
     private void OnEngineTokenExpired()
     {
-        Dispatcher.UIThread.Post(async () =>
+        _ = Task.Run(async () =>
         {
-            var newToken = await _authService.RefreshTokenAsync();
-            if (string.IsNullOrEmpty(newToken))
+            var newToken = await _authService.RefreshTokenAsync(force: true);
+            if (!string.IsNullOrEmpty(newToken))
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    IsConnected = false;
+                    Start();
+                });
+                return;
+            }
+
+            if (!await _authService.HasSavedSessionAsync())
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    IsActuallyConnected = false;
+                    Status = "SESSION EXPIRED";
+                    OnSessionExpired?.Invoke();
+                });
+                return;
+            }
+
+            // Refresh failed transiently (e.g. offline / wake from sleep); keep session and retry
+            Dispatcher.UIThread.Post(() =>
             {
                 IsActuallyConnected = false;
-                Status = "SESSION EXPIRED";
-                OnSessionExpired?.Invoke();
-            }
-            else
-            {
                 IsConnected = false;
-                Start();
-            }
+                Status = "RECONNECTING...";
+            });
+
+            await Task.Delay(5000);
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_isGlobalConnected() && IsSelected && !IsConnected)
+                {
+                    Start();
+                }
+            });
         });
     }
 

@@ -163,9 +163,37 @@ public partial class MainWindowViewModel : ViewModelBase
             {
                 await LoadTunnelsAsync(token);
             }
+            else if (await _authService.HasSavedSessionAsync())
+            {
+                _ = RetryInitializeSessionAsync();
+            }
         }
 
         _ = CheckForUpdatesBackgroundAsync();
+    }
+
+    private async Task RetryInitializeSessionAsync()
+    {
+        int[] delaysMs = { 3000, 5000, 10000, 15000, 30000 };
+        foreach (var delayMs in delaysMs)
+        {
+            await Task.Delay(delayMs);
+            if (!IsAuthenticated || !await _authService.HasSavedSessionAsync())
+            {
+                if (!await _authService.HasSavedSessionAsync() && IsAuthenticated)
+                {
+                    await Dispatcher.UIThread.InvokeAsync(LogOutAsync);
+                }
+                return;
+            }
+
+            var token = await _authService.GetTokenAsync();
+            if (!string.IsNullOrEmpty(token))
+            {
+                await LoadTunnelsAsync(token);
+                return;
+            }
+        }
     }
 
     [ObservableProperty]
@@ -341,7 +369,10 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         catch (UnauthorizedAccessException)
         {
-            await LogOutAsync();
+            if (!await _authService.HasSavedSessionAsync())
+            {
+                await LogOutAsync();
+            }
             return;
         }
         
@@ -383,7 +414,7 @@ public partial class MainWindowViewModel : ViewModelBase
                 {
                     Dispatcher.UIThread.Post(async () =>
                     {
-                        if (StatusKey != "Str_Status_AuthFailed")
+                        if (!await _authService.HasSavedSessionAsync() && StatusKey != "Str_Status_AuthFailed")
                         {
                             StatusKey = "Str_Status_SessionExpired";
                             IsAuthenticated = false;

@@ -4,6 +4,7 @@ using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -29,11 +30,6 @@ public static class SingleInstanceIpc
         return Path.Combine(dir, "single_instance.ipc");
     }
 
-    private static string GetFallbackPortFilePath()
-    {
-        return Path.Combine(Path.GetTempPath(), "darktunnel_ipc.port");
-    }
-
     private static (int port, string token)? ReadPortFile(string path)
     {
         try
@@ -52,6 +48,19 @@ public static class SingleInstanceIpc
         return null;
     }
 
+    private static bool IsValidToken(string expected, string? provided)
+    {
+        if (string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(provided))
+        {
+            return false;
+        }
+
+        var expectedBytes = Encoding.UTF8.GetBytes(expected);
+        var providedBytes = Encoding.UTF8.GetBytes(provided);
+        return expectedBytes.Length == providedBytes.Length &&
+               CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
+    }
+
     public static bool CheckAndForwardArgs(string[] args)
     {
         var payload = GetPayloadFromArgs(args);
@@ -61,12 +70,15 @@ public static class SingleInstanceIpc
             return true;
         }
 
-        if (TryForwardViaNamedPipe(PipeName, payload))
+        var token = ReadPortFile(GetPortFilePath())?.token ?? string.Empty;
+        var authenticatedPayload = string.IsNullOrEmpty(token) ? payload : $"{token}|{payload}";
+
+        if (TryForwardViaNamedPipe(PipeName, authenticatedPayload))
         {
             return true;
         }
 
-        if (TryForwardViaNamedPipe(LegacyPipeName, payload))
+        if (TryForwardViaNamedPipe(LegacyPipeName, authenticatedPayload))
         {
             return true;
         }
@@ -95,20 +107,7 @@ public static class SingleInstanceIpc
 
     private static bool TryForwardViaTcp(string payload)
     {
-        var primaryPath = GetPortFilePath();
-        var fallbackPath = GetFallbackPortFilePath();
-
-        if (TryConnectAndSendTcp(primaryPath, payload))
-        {
-            return true;
-        }
-
-        if (primaryPath != fallbackPath && TryConnectAndSendTcp(fallbackPath, payload))
-        {
-            return true;
-        }
-
-        return false;
+        return TryConnectAndSendTcp(GetPortFilePath(), payload);
     }
 
     private static bool TryConnectAndSendTcp(string portFilePath, string payload)
@@ -159,13 +158,16 @@ public static class SingleInstanceIpc
         }
     }
 
+    private static string? _activeIpcToken;
+
     public static void StartServer()
     {
-        StartTcpServer();
-        StartNamedPipeServer(PipeName);
+        _activeIpcToken ??= Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        StartTcpServer(_activeIpcToken);
+        StartNamedPipeServer(PipeName, _activeIpcToken);
     }
 
-    private static void StartTcpServer()
+    private static void StartTcpServer(string secretToken)
     {
         Task.Run(async () =>
         {
@@ -178,28 +180,39 @@ public static class SingleInstanceIpc
                 listener.Start();
 
                 var port = ((IPEndPoint)listener.LocalEndpoint).Port;
-                var secretToken = Guid.NewGuid().ToString("N");
 
                 portFile = GetPortFilePath();
-                var fallbackPortFile = GetFallbackPortFilePath();
-                var content = $"{port}:{secretToken}";
-
-                await File.WriteAllTextAsync(portFile, content);
-                try { await File.WriteAllTextAsync(fallbackPortFile, content); } catch { }
-
-                if (!OperatingSystem.IsWindows())
+                var portDir = Path.GetDirectoryName(portFile);
+                if (!string.IsNullOrEmpty(portDir) && !OperatingSystem.IsWindows())
                 {
                     try
                     {
-                        File.SetUnixFileMode(portFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                        File.SetUnixFileMode(portDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
                     }
                     catch { }
+                }
+
+                var content = $"{port}:{secretToken}";
+                if (!OperatingSystem.IsWindows())
+                {
+                    await using var fs = new FileStream(portFile, new FileStreamOptions
+                    {
+                        Mode = FileMode.Create,
+                        Access = FileAccess.Write,
+                        Share = FileShare.None,
+                        UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+                    });
+                    await using var writer = new StreamWriter(fs, Encoding.UTF8);
+                    await writer.WriteAsync(content);
+                }
+                else
+                {
+                    await File.WriteAllTextAsync(portFile, content);
                 }
 
                 AppDomain.CurrentDomain.ProcessExit += (s, e) =>
                 {
                     try { if (File.Exists(portFile)) File.Delete(portFile); } catch { }
-                    try { if (File.Exists(fallbackPortFile)) File.Delete(fallbackPortFile); } catch { }
                     try { listener.Stop(); } catch { }
                 };
 
@@ -220,7 +233,7 @@ public static class SingleInstanceIpc
                                 if (!string.IsNullOrEmpty(line))
                                 {
                                     var split = line.Split('|', 2);
-                                    if (split.Length == 2 && split[0] == secretToken)
+                                    if (split.Length == 2 && IsValidToken(secretToken, split[0]))
                                     {
                                         await writer.WriteLineAsync("OK");
                                         ProcessIncomingMessage(split[1]);
@@ -239,7 +252,7 @@ public static class SingleInstanceIpc
         });
     }
 
-    private static void StartNamedPipeServer(string pipeName)
+    private static void StartNamedPipeServer(string pipeName, string secretToken)
     {
         Task.Run(async () =>
         {
@@ -247,7 +260,12 @@ public static class SingleInstanceIpc
             {
                 try
                 {
-                    using var server = new NamedPipeServerStream(pipeName, PipeDirection.In, NamedPipeServerStream.MaxAllowedServerInstances);
+                    using var server = new NamedPipeServerStream(
+                        pipeName,
+                        PipeDirection.In,
+                        NamedPipeServerStream.MaxAllowedServerInstances,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                     await server.WaitForConnectionAsync();
 
                     using var reader = new StreamReader(server, Encoding.UTF8);
@@ -255,7 +273,11 @@ public static class SingleInstanceIpc
 
                     if (!string.IsNullOrEmpty(message))
                     {
-                        ProcessIncomingMessage(message);
+                        var split = message.Split('|', 2);
+                        if (split.Length == 2 && IsValidToken(secretToken, split[0]))
+                        {
+                            ProcessIncomingMessage(split[1]);
+                        }
                     }
                 }
                 catch (Exception ex)

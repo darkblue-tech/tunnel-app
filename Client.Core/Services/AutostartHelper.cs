@@ -169,6 +169,7 @@ X-GNOME-Autostart-enabled=true
                     Directory.CreateDirectory(dir);
                 }
 
+                var escapedExecPath = System.Security.SecurityElement.Escape(execPath) ?? execPath;
                 var content = $"""
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -178,7 +179,7 @@ X-GNOME-Autostart-enabled=true
     <string>tech.darkblue.tunnel</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{execPath}</string>
+        <string>{escapedExecPath}</string>
         <string>--minimized</string>
     </array>
     <key>RunAtLoad</key>

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Grpc.Core;
@@ -15,6 +16,7 @@ public class ControlChannelGrpcClient : IControlChannelClient
     private TunnelControl.TunnelControlClient? _client;
     private AsyncDuplexStreamingCall<ControlMessage, ControlResponse>? _streamCall;
     private CancellationTokenSource? _cts;
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
 
     public async Task ConnectAsync(Uri uri, CancellationToken cancellationToken = default)
     {
@@ -23,12 +25,14 @@ public class ControlChannelGrpcClient : IControlChannelClient
             HttpHandler = new SocketsHttpHandler 
             { 
                 UseProxy = false,
+                EnableMultipleHttp2Connections = true,
                 KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
                 KeepAlivePingDelay = TimeSpan.FromSeconds(30),
                 KeepAlivePingTimeout = TimeSpan.FromSeconds(10)
             },
             DisposeHttpClient = true,
-            MaxReceiveMessageSize = 16 * 1024 * 1024 // 16MB
+            MaxReceiveMessageSize = 16 * 1024 * 1024, // 16MB
+            MaxSendMessageSize = 16 * 1024 * 1024
         };
 
         if (uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
@@ -43,11 +47,25 @@ public class ControlChannelGrpcClient : IControlChannelClient
         _streamCall = _client.StreamControlMessages(cancellationToken: cancellationToken);
     }
 
+    private async Task WriteLockedAsync(ControlMessage message)
+    {
+        await _sendLock.WaitAsync();
+        try
+        {
+            var streamCall = _streamCall;
+            if (streamCall?.RequestStream == null)
+                throw new InvalidOperationException("Not connected to gRPC server");
+
+            await streamCall.RequestStream.WriteAsync(message);
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
+    }
+
     public async Task SendAuthAsync(string clientName, string? accessToken = null)
     {
-        if (_streamCall?.RequestStream == null)
-            throw new InvalidOperationException("Not connected to gRPC server");
-
         var message = new ControlMessage 
         { 
             Auth = new AuthMessage 
@@ -57,20 +75,17 @@ public class ControlChannelGrpcClient : IControlChannelClient
             }
         };
 
-        await _streamCall.RequestStream.WriteAsync(message);
+        await WriteLockedAsync(message);
     }
 
     public async Task SendPingAsync()
     {
-        if (_streamCall?.RequestStream == null)
-            throw new InvalidOperationException("Not connected to gRPC server");
-
         var message = new ControlMessage 
         { 
             Ping = new PingMessage()
         };
 
-        await _streamCall.RequestStream.WriteAsync(message);
+        await WriteLockedAsync(message);
     }
 
     public async Task SendRegisterTunnelAsync(
@@ -79,9 +94,6 @@ public class ControlChannelGrpcClient : IControlChannelClient
         int localPort,
         int publicPort = 0)
     {
-        if (_streamCall?.RequestStream == null)
-            throw new InvalidOperationException("Not connected to gRPC server");
-
         var message = new ControlMessage 
         { 
             RegisterTunnel = new RegisterTunnelMessage 
@@ -93,14 +105,11 @@ public class ControlChannelGrpcClient : IControlChannelClient
             }
         };
 
-        await _streamCall.RequestStream.WriteAsync(message);
+        await WriteLockedAsync(message);
     }
 
     public async Task SendStreamDataAsync(string streamId, ReadOnlyMemory<byte> payload)
     {
-        if (_streamCall?.RequestStream == null)
-            throw new InvalidOperationException("Not connected to gRPC server");
-
         var message = new ControlMessage 
         { 
             StreamData = new StreamDataMessage 
@@ -110,14 +119,11 @@ public class ControlChannelGrpcClient : IControlChannelClient
             }
         };
 
-        await _streamCall.RequestStream.WriteAsync(message);
+        await WriteLockedAsync(message);
     }
 
     public async Task SendStreamCloseAsync(string streamId)
     {
-        if (_streamCall?.RequestStream == null)
-            throw new InvalidOperationException("Not connected to gRPC server");
-
         var message = new ControlMessage 
         { 
             StreamClose = new StreamCloseMessage 
@@ -126,7 +132,7 @@ public class ControlChannelGrpcClient : IControlChannelClient
             }
         };
 
-        await _streamCall.RequestStream.WriteAsync(message);
+        await WriteLockedAsync(message);
     }
 
     public async Task<ControlMessageDto?> ReceiveAsync(CancellationToken cancellationToken = default)
@@ -192,8 +198,10 @@ public class ControlChannelGrpcClient : IControlChannelClient
 
     public async ValueTask DisposeAsync()
     {
+        var acquired = false;
         try
         {
+            acquired = await _sendLock.WaitAsync(TimeSpan.FromSeconds(2));
             if (_streamCall?.RequestStream != null)
             {
                 await _streamCall.RequestStream.CompleteAsync();
@@ -202,6 +210,13 @@ public class ControlChannelGrpcClient : IControlChannelClient
         catch
         {
             // Ignore errors during cleanup
+        }
+        finally
+        {
+            if (acquired)
+            {
+                _sendLock.Release();
+            }
         }
 
         _cts?.Cancel();
